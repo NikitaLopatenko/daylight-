@@ -57,6 +57,36 @@ export function writeLastPlannerDay(dayKey: string) {
   localStorage.setItem(PLANNER_DAY_KEY, dayKey);
 }
 
+/**
+ * Habit checks belong to one planner day (rolls at 8:00).
+ * Yesterday's checks are archived on that day, then cleared.
+ * A check sticks today only if today's journal already lists it.
+ */
+export function alignDailyHabits<T extends { title: string; done: boolean }>(
+  habits: T[],
+  journal: Journal,
+  todayKey: string,
+  previousDay: string | null,
+): { habits: T[]; journal: Journal } {
+  let nextJournal = journal;
+  let nextHabits = habits;
+
+  if (previousDay && previousDay !== todayKey) {
+    const stillChecked = nextHabits.filter((habit) => habit.done).map((habit) => habit.title);
+    const prior = nextJournal[previousDay] ?? emptyDay();
+    const logged = [...new Set([...(prior.habits ?? []), ...stillChecked])];
+    nextJournal = {
+      ...nextJournal,
+      [previousDay]: { ...emptyDay(), ...prior, habits: logged },
+    };
+    nextHabits = nextHabits.map((habit) => ({ ...habit, done: false }));
+  }
+
+  const loggedToday = new Set(nextJournal[todayKey]?.habits ?? []);
+  nextHabits = nextHabits.map((habit) => ({ ...habit, done: loggedToday.has(habit.title) }));
+  return { habits: nextHabits, journal: nextJournal };
+}
+
 export function updateDay(dayKey: string, patch: Partial<DayLog>) {
   const journal = readJournal();
   journal[dayKey] = { ...emptyDay(), ...journal[dayKey], ...patch };

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Daylight</title>
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      cursor: default;
+    }
+  </style>
+</head>
+<body>
+  <script>
+    let ready = false;
+    setTimeout(() => { ready = true; }, 400);
+
+    function hide() {
+      const tauri = window.__TAURI__;
+      if (tauri && tauri.core) tauri.core.invoke("hide_screen_shade");
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") hide();
+    });
+    document.addEventListener("pointerdown", () => {
+      if (ready) hide();
+    });
+  </script>
+</body>
+</html>

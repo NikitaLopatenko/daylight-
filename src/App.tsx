@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import {
@@ -18,6 +19,7 @@ import {
   type SuggestedPlan,
 } from "./planner";
 import {
+  alignDailyHabits,
   buildHeatmap,
   describeSleep,
   emptyDay,
@@ -38,22 +40,13 @@ import { SleepTimeline } from "./SleepTimeline";
 import { askPlanner, isGeminiConfigured } from "./lib/gemini";
 import {
   buildGeminiNewsPrompt,
-  goalScoutTargets,
-  importGeminiBriefing,
-  launchGeminiNewsScout,
+  markMorningBriefingDone,
   readBriefing,
   runMorningScout,
   splitList,
   type MorningBriefing,
+  type MorningPlanContext,
 } from "./lib/scout";
-import {
-  capturePointAfterCountdown,
-  macroIsReady,
-  readScoutMacroConfig,
-  runGeminiScreenMacro,
-  writeScoutMacroConfig,
-  type ScoutMacroConfig,
-} from "./lib/scoutMacro";
 import {
   editablePlanFrom,
   parseDeepResearchPlan,
@@ -122,6 +115,7 @@ import {
 import {
   alertPendingCheckIn,
   bringDaylightForward,
+  releaseCheckInRaise,
   ensureCheckInNotificationPermission,
 } from "./lib/checkInAlerts";
 import { startVoiceInput, type VoiceSession } from "./speech";
@@ -141,8 +135,7 @@ type VoiceTarget =
   | "newBirthday"
   | "newPlaceName"
   | "newPlaceAddress"
-  | "customAddress"
-  | "geminiImport";
+  | "customAddress";
 
 type TaskPriority = "red" | "yellow" | "green";
 
@@ -278,7 +271,10 @@ function App() {
     return sortTasksByPriority(stored.map((task) => normalizeTask(task as Task)));
   });
   const [newTaskPriority, setNewTaskPriority] = useState<TaskPriority>("yellow");
-  const [habits, setHabits] = useState<Habit[]>(() => readStored("daylight-habits", initialHabits));
+  const [habits, setHabits] = useState<Habit[]>(() => {
+    const stored = readStored("daylight-habits", initialHabits);
+    return alignDailyHabits(stored, readJournal(), plannerDayKey(), readLastPlannerDay()).habits;
+  });
   const [schedule, setSchedule] = useState<ScheduleEvent[]>(() => readStored("daylight-schedule-v2", initialSchedule));
   const [birthdays, setBirthdays] = useState<Birthday[]>(() => readStored("daylight-birthdays", initialBirthdays));
   const [places, setPlaces] = useState<PlaceSettings>(readPlaceSettings);
@@ -356,13 +352,7 @@ function App() {
   const [briefing, setBriefing] = useState<MorningBriefing | null>(() => readBriefing(plannerDayKey(new Date())));
   const [scoutStatus, setScoutStatus] = useState<"idle" | "running" | "error">("idle");
   const [scoutMessage, setScoutMessage] = useState("");
-  const [scoutPrompt, setScoutPrompt] = useState("");
-  const [geminiImportText, setGeminiImportText] = useState("");
-  const [importOpen, setImportOpen] = useState(false);
-  const [macroConfig, setMacroConfig] = useState<ScoutMacroConfig>(() => readScoutMacroConfig());
-  const [macroOpen, setMacroOpen] = useState(false);
-  const [captureMessage, setCaptureMessage] = useState("");
-  const scoutSyncedFor = useRef<string>("");
+  const [plannerReady, setPlannerReady] = useState(() => !isFirebaseConfigured());
   const voiceSession = useRef<VoiceSession | null>(null);
   const habitsRef = useRef(habits);
   const plannerHydrated = useRef(false);
@@ -482,6 +472,7 @@ function App() {
       setSyncMessage(`Loaded cloud planner (updated ${new Date(planner.updatedAtMs || Date.now()).toLocaleString()}).`);
     }
     plannerHydrated.current = true;
+    setPlannerReady(true);
     // After hydrate, mark gaps since last multi-device activity as screen-free.
     applyScreenFreeGaps();
   }
@@ -498,23 +489,42 @@ function App() {
     const nextCheckIns = mergeCheckInLogs(readCheckIns(), planner.checkIns ?? {});
     const nextBeats = mergeHeartbeats(readLocalHeartbeats(), planner.deviceHeartbeats ?? {});
 
+    const todayKey = plannerDayKey();
+    const aligned = alignDailyHabits(
+      nextHabits,
+      nextJournal,
+      todayKey,
+      planner.lastPlannerDay || readLastPlannerDay(),
+    );
+
     setTasks(nextTasks);
-    setHabits(nextHabits);
+    setHabits(aligned.habits);
     setSchedule(nextSchedule);
     setBirthdays(nextBirthdays);
     setPlaces(nextPlaces);
-    setJournal(nextJournal);
+    setJournal(aligned.journal);
     setCheckIns(nextCheckIns);
     setDeviceHeartbeats(nextBeats);
     localStorage.setItem("daylight-tasks", JSON.stringify(nextTasks));
-    localStorage.setItem("daylight-habits", JSON.stringify(nextHabits));
+    localStorage.setItem("daylight-habits", JSON.stringify(aligned.habits));
     localStorage.setItem("daylight-schedule-v2", JSON.stringify(nextSchedule));
     localStorage.setItem("daylight-birthdays", JSON.stringify(nextBirthdays));
     localStorage.setItem("daylight-places", JSON.stringify(nextPlaces));
-    writeJournal(nextJournal);
+    writeJournal(aligned.journal);
     writeCheckIns(nextCheckIns);
     writeLocalHeartbeats(nextBeats);
-    if (planner.lastPlannerDay) writeLastPlannerDay(planner.lastPlannerDay);
+    writeLastPlannerDay(todayKey);
+    plannerSnapshot.current = {
+      ...plannerSnapshot.current,
+      tasks: nextTasks,
+      habits: aligned.habits,
+      schedule: nextSchedule,
+      birthdays: nextBirthdays,
+      places: nextPlaces,
+      journal: aligned.journal,
+      checkIns: nextCheckIns,
+      deviceHeartbeats: nextBeats,
+    };
   }
 
   function queuePlannerSync() {
@@ -642,6 +652,7 @@ function App() {
     writeCheckInsEnabled(next);
     if (!next) {
       setPendingCheckIn(null);
+      void releaseCheckInRaise(alwaysOnTop);
       return;
     }
     void ensureCheckInNotificationPermission();
@@ -658,11 +669,15 @@ function App() {
       .then(async (user) => {
         if (!user) {
           setCloudStatus("Firebase config found, but anonymous sign-in failed. Enable Anonymous in Authentication.");
+          setPlannerReady(true);
           return;
         }
         await connectCloudVault(user.uid);
       })
-      .catch(() => setCloudStatus("Could not reach Firebase. Check Anonymous sign-in and your keys."));
+      .catch(() => {
+        setCloudStatus("Could not reach Firebase. Check Anonymous sign-in and your keys.");
+        setPlannerReady(true);
+      });
   }, []);
 
   const today = now;
@@ -674,20 +689,7 @@ function App() {
   useEffect(() => {
     const existing = readBriefing(dayKey);
     if (existing) setBriefing(existing);
-
-    const prompt = buildGeminiNewsPrompt(goals, dayKey, lifeStory);
-    setScoutPrompt(prompt);
-
-    const syncKey = `${dayKey}:${goals.map((goal) => goal.id).join(",")}:${prompt.length}:${lifeStory.length}`;
-    if (cloudUserId && goalScoutTargets(goals).length && scoutSyncedFor.current !== syncKey) {
-      scoutSyncedFor.current = syncKey;
-      void saveScoutPrompt(cloudUserId, prompt);
-    }
-
-    if (!existing && goalScoutTargets(goals).length) {
-      setScoutMessage("Prompt synced. Open in Gemini (Ctrl+V), then paste the JSON reply back here.");
-    }
-  }, [dayKey, goals, cloudUserId, lifeStory]);
+  }, [dayKey]);
   habitsRef.current = habits;
   const dateLabel = new Intl.DateTimeFormat("en-US", {
     weekday: "long",
@@ -830,6 +832,7 @@ function App() {
           persistHeartbeats(beats);
           applyScreenFreeGaps();
         }
+        if (!readCheckInsEnabled()) return;
         if (Date.now() < readSnoozeUntil()) return;
         const pending = pendingCheckInSlot(readCheckIns(), device, new Date());
         if (!pending) return;
@@ -865,14 +868,14 @@ function App() {
   useEffect(() => {
     const last = readLastPlannerDay();
     const currentHabits = habitsRef.current;
-    if (last && last !== dayKey) {
-      const completed = currentHabits.filter((habit) => habit.done).map((habit) => habit.title);
-      const next = readJournal();
-      next[last] = { ...emptyDay(), ...next[last], habits: completed };
-      persistJournal(next);
-      persistHabits(currentHabits.map((habit) => ({ ...habit, done: false })));
-    }
-    writeLastPlannerDay(dayKey);
+    const journal = readJournal();
+    const aligned = alignDailyHabits(currentHabits, journal, dayKey, last);
+    const habitsChanged = aligned.habits.some((habit, index) => habit.done !== currentHabits[index]?.done)
+      || aligned.habits.length !== currentHabits.length;
+    const journalChanged = JSON.stringify(aligned.journal) !== JSON.stringify(journal);
+    if (journalChanged) persistJournal(aligned.journal);
+    if (habitsChanged) persistHabits(aligned.habits);
+    if (last !== dayKey) writeLastPlannerDay(dayKey);
     queuePlannerSync();
   }, [dayKey]);
 
@@ -1230,91 +1233,46 @@ function App() {
     setGoalNotes("");
   }
 
-  function persistMacro(next: ScoutMacroConfig) {
-    setMacroConfig(next);
-    writeScoutMacroConfig(next);
+  function morningPlanContext(): MorningPlanContext {
+    return {
+      weekday: currentDay,
+      schedule: todaysSchedule.map((event) => ({
+        time: event.time,
+        endTime: event.endTime,
+        title: event.title,
+        location: event.location,
+      })),
+      tasks: tasks.map((task) => ({
+        title: task.title,
+        priority: task.priority,
+        context: task.context,
+        done: task.done,
+      })),
+      habits: habits.map((habit) => ({ title: habit.title, done: habit.done })),
+    };
   }
 
-  async function captureMacroPoint(key: keyof ScoutMacroConfig["points"]) {
-    setCaptureMessage(`Hover the ${key} spot — capturing in 3…`);
-    try {
-      const point = await capturePointAfterCountdown(3, (left) => {
-        setCaptureMessage(left > 0 ? `Hover the ${key} spot — capturing in ${left}…` : `Captured ${key}.`);
-      });
-      persistMacro({
-        ...macroConfig,
-        points: { ...macroConfig.points, [key]: point },
-      });
-      setCaptureMessage(`${key}: (${point.x}, ${point.y})`);
-    } catch (error) {
-      setCaptureMessage(error instanceof Error ? error.message : "Capture failed (run the desktop app, not the browser).");
-    }
-  }
-
-  async function openGeminiNewsFlow() {
-    const prompt = scoutPrompt || buildGeminiNewsPrompt(goals, dayKey, lifeStory);
-    setScoutPrompt(prompt);
-    if (cloudUserId) void saveScoutPrompt(cloudUserId, prompt);
-    setScoutStatus("running");
-
-    if (macroIsReady(macroConfig)) {
-      setScoutMessage(`Running screen macro… waiting ~${macroConfig.waitSeconds}s for Gemini, then copying the reply.`);
-      try {
-        const reply = await runGeminiScreenMacro(prompt, macroConfig);
-        const next = importGeminiBriefing(reply, dayKey);
-        setBriefing(next);
-        setScoutStatus("idle");
-        setScoutMessage(`Macro imported ${next.opportunities.length} signal${next.opportunities.length === 1 ? "" : "s"}.`);
-        setImportOpen(false);
-      } catch (error) {
-        setScoutStatus("error");
-        setScoutMessage(error instanceof Error ? error.message : "Screen macro failed.");
-        setImportOpen(true);
-      }
-      return;
-    }
-
-    setScoutMessage("Copied latest goal prompt. Opening Gemini — paste with Ctrl+V, then bring the JSON back. (Or calibrate the screen macro.)");
-    try {
-      await launchGeminiNewsScout(prompt);
-      setScoutStatus("idle");
-      setImportOpen(true);
-    } catch (error) {
-      setScoutStatus("error");
-      setScoutMessage(error instanceof Error ? error.message : "Could not open Gemini.");
-    }
-  }
-
-  function importGeminiReply(event: FormEvent) {
-    event.preventDefault();
-    if (!geminiImportText.trim()) return;
-    try {
-      const next = importGeminiBriefing(geminiImportText, dayKey);
-      setBriefing(next);
-      setGeminiImportText("");
-      setImportOpen(false);
-      setScoutStatus("idle");
-      setScoutMessage(`Imported ${next.opportunities.length} signal${next.opportunities.length === 1 ? "" : "s"} from Gemini.`);
-    } catch (error) {
-      setScoutStatus("error");
-      setScoutMessage(error instanceof Error ? error.message : "Could not parse Gemini JSON.");
-    }
-  }
-
-  async function runApiScoutFallback() {
+  async function refreshMorningBriefing() {
     if (scoutStatus === "running") return;
     setScoutStatus("running");
-    setScoutMessage("Running API fallback scout…");
+    setScoutMessage("Opening Gemini and waiting for the reply…");
     try {
-      const next = await runMorningScout(goals, dayKey, lifeStory);
+      const next = await runMorningScout(goals, dayKey, lifeStory, morningPlanContext());
       setBriefing(next);
-      setScoutStatus("idle");
-      setScoutMessage(next.opportunities.length
-        ? `API scout found ${next.opportunities.length} signal${next.opportunities.length === 1 ? "" : "s"}.`
-        : "API scout finished — no strong signals.");
+      if (next.sourcesNote === "pasted") {
+        setScoutStatus("idle");
+        setScoutMessage("Prompt is in Gemini.");
+      } else if (next.source === "gemini-api" || next.source === "gemini-app") {
+        markMorningBriefingDone(dayKey);
+        setScoutStatus("idle");
+        setScoutMessage("Morning briefing is ready.");
+      } else {
+        setScoutStatus("error");
+        setScoutMessage("");
+      }
     } catch (error) {
       setScoutStatus("error");
-      setScoutMessage(error instanceof Error ? error.message : "Scout failed.");
+      setScoutMessage(error instanceof Error ? error.message : "Could not build the morning briefing.");
     }
   }
 
@@ -1402,11 +1360,9 @@ function App() {
       });
       const nextGoals = await loadGoals(cloudUserId);
       setGoals(nextGoals);
-      const prompt = buildGeminiNewsPrompt(nextGoals, dayKey, lifeStory);
-      setScoutPrompt(prompt);
-      await saveScoutPrompt(cloudUserId, prompt);
+      await saveScoutPrompt(cloudUserId, buildGeminiNewsPrompt(nextGoals, dayKey, lifeStory, morningPlanContext()));
       setResearchDraft(null);
-      setScoutMessage(`Goal path saved. Scout prompt updated with ${draft.proposedWatchQueries.length} watch queries.`);
+      setScoutMessage(`Goal path saved. The next morning briefing will use ${draft.proposedWatchQueries.length} watch queries.`);
     } catch (error) {
       setResearchError(error instanceof Error ? error.message : "Could not save researched path.");
     } finally {
@@ -1437,7 +1393,6 @@ function App() {
       case "newPlaceName": return newPlaceName;
       case "newPlaceAddress": return newPlaceAddress;
       case "customAddress": return customAddress;
-      case "geminiImport": return geminiImportText;
     }
   }
 
@@ -1456,7 +1411,6 @@ function App() {
       case "newPlaceName": setNewPlaceName(value); break;
       case "newPlaceAddress": setNewPlaceAddress(value); break;
       case "customAddress": setCustomAddress(value); break;
-      case "geminiImport": setGeminiImportText(value); break;
     }
   }
 
@@ -1585,6 +1539,22 @@ function App() {
             )}
           </div>
           <div className="topbar-actions">
+            <button
+              className="assistant-trigger"
+              type="button"
+              title="Cover this screen in black. Click the black screen or press Esc to bring it back. Programs keep running."
+              onClick={() => void invoke("show_screen_shade")}
+            >
+              Dim
+            </button>
+            <button
+              className="assistant-trigger"
+              type="button"
+              title="Turn the display off. Programs keep running. Move the mouse to wake the screen. Let go of the mouse and hold still for a second."
+              onClick={() => void invoke("turn_off_display")}
+            >
+              Screen off
+            </button>
             <VoiceMic
               className="topbar-voice"
               listening={voiceListening}
@@ -1608,7 +1578,7 @@ function App() {
                 {briefing?.opportunities?.length ? (
                   <p>▣ {briefing.opportunities.length} opportunity signal{briefing.opportunities.length === 1 ? "" : "s"} from this morning’s scout.</p>
                 ) : (
-                  <p>▣ Morning scout will watch your long-term goals for openings and signals.</p>
+                  <p>▣ The morning briefing will list what to do today.</p>
                 )}
                 {scoutMessage && <p>{scoutMessage}</p>}
               </div>
@@ -1636,123 +1606,34 @@ function App() {
             <article className="opportunity-card">
               <div className="opportunity-heading">
                 <div>
-                  <small>MORNING OPPORTUNITY SCOUT</small>
-                  <h3>Signals for your goals</h3>
+                  <small>THIS MORNING</small>
+                  <h3>What to do today</h3>
                 </div>
                 <div className="opportunity-actions">
                   <button
                     type="button"
                     className="primary-action"
-                    disabled={scoutStatus === "running" || !goalScoutTargets(goals).length}
-                    onClick={() => void openGeminiNewsFlow()}
+                    disabled={scoutStatus === "running"}
+                    onClick={() => void refreshMorningBriefing()}
                   >
-                    {macroIsReady(macroConfig) ? "Run Gemini macro" : "Open in Gemini"}
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-action"
-                    onClick={() => setMacroOpen((open) => !open)}
-                  >
-                    {macroOpen ? "Hide macro" : "Calibrate macro"}
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-action"
-                    onClick={() => setImportOpen((open) => !open)}
-                  >
-                    {importOpen ? "Hide import" : "Paste reply"}
+                    {scoutStatus === "running" ? "Writing…" : "Refresh"}
                   </button>
                 </div>
               </div>
-              {macroOpen && (
-                <div className="macro-panel">
-                  <p>
-                    Machine-local shortcut: click fixed screen coordinates (your pinned Gemini chat → input → Ctrl+V → Enter → wait → copy reply).
-                    Recalibrate if the window moves. Works in the Daylight desktop app only.
-                  </p>
-                  <label className="macro-toggle">
-                    <input
-                      type="checkbox"
-                      checked={macroConfig.enabled}
-                      onChange={(event) => persistMacro({ ...macroConfig, enabled: event.target.checked })}
-                    />
-                    Enable screen macro for “Run Gemini macro”
-                  </label>
-                  <label className="macro-toggle">
-                    <input
-                      type="checkbox"
-                      checked={macroConfig.openGeminiFirst}
-                      onChange={(event) => persistMacro({ ...macroConfig, openGeminiFirst: event.target.checked })}
-                    />
-                    Open gemini.google.com first
-                  </label>
-                  <label className="macro-wait">
-                    Wait for answer (seconds)
-                    <input
-                      type="number"
-                      min={5}
-                      max={300}
-                      value={macroConfig.waitSeconds}
-                      onChange={(event) => persistMacro({
-                        ...macroConfig,
-                        waitSeconds: Number(event.target.value) || 45,
-                      })}
-                    />
-                  </label>
-                  <div className="macro-points">
-                    {([
-                      ["chat", "1. Pinned Gemini chat"],
-                      ["input", "2. Message input box"],
-                      ["response", "3. Reply text area"],
-                    ] as const).map(([key, label]) => (
-                      <button key={key} type="button" className="ghost-action" onClick={() => void captureMacroPoint(key)}>
-                        {label}
-                        {macroConfig.points[key]
-                          ? ` · (${macroConfig.points[key]!.x}, ${macroConfig.points[key]!.y})`
-                          : " · not set"}
-                      </button>
-                    ))}
-                  </div>
-                  {captureMessage && <p className="opportunity-footnote">{captureMessage}</p>}
-                </div>
-              )}
               <p className="opportunity-summary">
                 {briefing?.summary
-                  || (goalScoutTargets(goals).length
-                    ? "Goals stay in Firebase. Each morning we rebuild the scout prompt from them, copy it, and open Gemini so your subscription can deep-search the web."
-                    : "Add a long-term goal with watch topics / people in Goals first.")}
+                  || (scoutStatus === "running"
+                    ? "Looking at your schedule, open tasks, and anything timely."
+                    : "Each morning Daylight writes this from your schedule, tasks, and goals.")}
               </p>
               {briefing?.nextActions?.length ? (
                 <div className="next-actions">
-                  <small>NEXT REACTIONS</small>
+                  <small>DO THIS</small>
                   <ol>
                     {briefing.nextActions.map((action) => <li key={action}>{action}</li>)}
                   </ol>
                 </div>
               ) : null}
-              {importOpen && (
-                <form className="gemini-import" onSubmit={importGeminiReply}>
-                  <div className="voice-field">
-                    <textarea
-                      value={geminiImportText}
-                      onChange={(event) => setGeminiImportText(event.target.value)}
-                      onFocus={() => rememberVoiceTarget("geminiImport")}
-                      placeholder='Paste Gemini’s JSON reply here… { "summary": "...", "nextActions": [...], "opportunities": [...] }'
-                    />
-                    <VoiceMic
-                      listening={voiceListening}
-                      active={voiceTarget === "geminiImport"}
-                      onClick={() => toggleVoiceFor("geminiImport")}
-                    />
-                  </div>
-                  <div className="opportunity-actions">
-                    <button className="primary-action" type="submit">Import briefing</button>
-                    <button type="button" className="ghost-action" onClick={() => void runApiScoutFallback()}>
-                      API fallback
-                    </button>
-                  </div>
-                </form>
-              )}
               {briefing?.opportunities?.length ? (
                 <div className="opportunity-list">
                   {briefing.opportunities.map((item) => (
@@ -1772,15 +1653,16 @@ function App() {
                     </article>
                   ))}
                 </div>
-              ) : (
+              ) : briefing?.summary ? null : (
                 <p className="empty-note">
-                  {scoutMessage || "No briefing yet — Open in Gemini, then Paste reply."}
+                  {scoutMessage || "The morning briefing shows up here on its own."}
                 </p>
               )}
               <p className="opportunity-footnote">
-                {scoutMessage ? `${scoutMessage} · ` : ""}
-                {briefing?.sourcesNote
-                  || "Preferred path: Gemini app with your Pro subscription. Prompt is synced to Firebase whenever goals change."}
+                {scoutMessage && scoutMessage !== briefing?.summary ? `${scoutMessage} · ` : ""}
+                {briefing?.sourcesNote && briefing.sourcesNote !== briefing.summary
+                  ? briefing.sourcesNote
+                  : "Runs by itself once each morning. Recording off keeps the window in the background."}
               </p>
             </article>
 
@@ -2109,18 +1991,9 @@ function App() {
               <div>
                 <h2>Long-term goals</h2>
                 <p>
-                  {cloudStatus}. Goals, todos, habits, schedule, birthdays, places, and journal sync when you sign in. They also guide Gemini chat and the morning scout
-                  (openings, papers, events, public signals).
+                  {cloudStatus}. Goals, todos, habits, schedule, birthdays, places, and journal sync when you sign in. They also guide the automatic morning briefing.
                 </p>
               </div>
-              <button
-                type="button"
-                className="primary-action"
-                disabled={scoutStatus === "running" || !goalScoutTargets(goals).length}
-                onClick={() => void openGeminiNewsFlow()}
-              >
-                Open scout in Gemini
-              </button>
             </div>
             {!isFirebaseConfigured() ? (
               <div className="plan-empty compact">
@@ -2234,7 +2107,7 @@ function App() {
                   Tip: add “work in Marsden lab”, then use
                   <strong> Deep research in Gemini Pro</strong> (best search) or
                   <strong> Research how to get there</strong> (5 API agents: academic fit, warm ties, referrals, events, industry).
-                  Confirm before it updates the morning scout.
+                  Confirm before it updates the morning briefing.
                   {scoutMessage ? ` ${scoutMessage}` : ""}
                 </p>
                 {researchError && <p className="plan-error">{researchError}</p>}
@@ -2449,6 +2322,17 @@ function App() {
             </div>
 
             <article className="checkin-card">
+              <button type="button" className="settings-inline-toggle checkin-record-toggle" onClick={toggleCheckInsEnabled}>
+                <div>
+                  <strong>{checkInsEnabled ? "Recording on" : "Recording off"}</strong>
+                  <small>
+                    {checkInsEnabled
+                      ? "Every 30 minutes: a notification, and Daylight comes to the front."
+                      : "Quiet. No check-in notifications, and Daylight stays in the background."}
+                  </small>
+                </div>
+                <span className={`switch ${checkInsEnabled ? "on" : ""}`}><i /></span>
+              </button>
               <div className="section-heading">
                 <div>
                   <h2>Device time grid</h2>
@@ -2778,8 +2662,8 @@ function App() {
                 <div>
                   <strong>30-minute check-ins</strong>
                   <small>
-                    Every half hour: OS notification + Daylight jumps to the front so you can tap a category.
-                    Allow notifications when asked. On phone, keep the Home Screen app running in the background.
+                    On: every half hour Daylight notifies you and jumps to the front.
+                    Off: no notifications, and the window stays in the background — useful in a meeting or at a conference.
                   </small>
                 </div>
                 <span className={`switch ${checkInsEnabled ? "on" : ""}`}><i /></span>
@@ -3013,6 +2897,9 @@ function App() {
               </button>
               <button type="button" className="secondary-action" onClick={() => savePendingCheckIn("", true)}>
                 Skip
+              </button>
+              <button type="button" className="secondary-action" onClick={toggleCheckInsEnabled}>
+                Turn recording off
               </button>
             </footer>
           </div>

@@ -1,4 +1,6 @@
+mod gemini_browser;
 mod input_macro;
+mod screen_shade;
 mod window_raise;
 
 use tauri::{
@@ -24,7 +26,11 @@ pub fn run() {
             input_macro::clipboard_write,
             input_macro::clipboard_read,
             input_macro::sleep_ms,
+            gemini_browser::run_gemini_browser_scout,
             window_raise::force_raise_main_window,
+            screen_shade::show_screen_shade,
+            screen_shade::hide_screen_shade,
+            screen_shade::turn_off_display,
         ])
         .setup(|app| {
             // Register Daylight for Windows startup so it opens after login.

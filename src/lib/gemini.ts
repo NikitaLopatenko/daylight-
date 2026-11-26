@@ -99,24 +99,30 @@ export async function askPlanner(input: {
     { role: "user", parts: [{ text: input.message }] },
   ];
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents,
-      }),
-    },
-  );
-  if (!response.ok) {
-    throw new Error(`Gemini request failed (${response.status}).`);
+  const models = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
+  let lastStatus = 0;
+  for (const model of models) {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents,
+        }),
+      },
+    );
+    if (!response.ok) {
+      lastStatus = response.status;
+      if (response.status === 404 || response.status === 429 || response.status === 503) continue;
+      throw new Error(`Gemini request failed (${response.status}).`);
+    }
+    const data = await response.json() as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    };
+    const reply = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("").trim();
+    if (reply) return reply;
   }
-  const data = await response.json() as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  const reply = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("").trim();
-  if (!reply) throw new Error("Gemini returned an empty reply.");
-  return reply;
+  throw new Error(`Gemini request failed (${lastStatus || "empty reply"}).`);
 }

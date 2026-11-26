@@ -8,5 +8,6 @@ commands.allow = [
   "send_hotkey",
   "clipboard_write",
   "clipboard_read",
-  "sleep_ms"
+  "sleep_ms",
+  "run_gemini_browser_scout"
 ]

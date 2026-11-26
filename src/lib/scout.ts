@@ -1,8 +1,9 @@
 import { lifeStoryForPrompt } from "../data/lifeStory";
 import type { Goal } from "./firebase";
+import { isDesktopShell, runGeminiBrowserScout } from "./geminiBrowser";
 import { openExternal } from "./openExternal";
 
-export type OpportunityKind = "opening" | "publication" | "event" | "signal" | "news" | "other";
+export type OpportunityKind = "opening" | "publication" | "event" | "signal" | "news" | "plan" | "other";
 
 export type Opportunity = {
   id: string;
@@ -24,8 +25,18 @@ export type MorningBriefing = {
   nextActions: string[];
   opportunities: Opportunity[];
   sourcesNote: string;
-  source: "gemini-app" | "gemini-api" | "openalex" | "empty";
+  source: "gemini-app" | "gemini-api" | "openalex" | "local" | "empty";
 };
+
+export type MorningPlanContext = {
+  weekday: string;
+  schedule: { time: string; endTime?: string; title: string; location?: string }[];
+  tasks: { title: string; priority: string; context: string; done: boolean }[];
+  habits: { title: string; done: boolean }[];
+};
+
+const AUTO_BRIEFING_KEY = "daylight-morning-briefing-day";
+const SCOUT_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
 
 const STORAGE_KEY = "daylight-briefings";
 export const GEMINI_APP_URL = "https://gemini.google.com/app";
@@ -77,6 +88,18 @@ export function writeBriefing(briefing: MorningBriefing) {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
 }
 
+export function morningBriefingDoneFor(date: string) {
+  try {
+    return localStorage.getItem(AUTO_BRIEFING_KEY) === date;
+  } catch {
+    return false;
+  }
+}
+
+export function markMorningBriefingDone(date: string) {
+  localStorage.setItem(AUTO_BRIEFING_KEY, date);
+}
+
 export function goalScoutTargets(goals: Goal[]) {
   return goals.filter((goal) => goal.status === "active" && (
     goal.watchQueries.length > 0 || goal.people.length > 0 || Boolean(goal.title.trim())
@@ -101,57 +124,64 @@ function describeGoalsBlock(goals: Goal[]) {
   }).join("\n\n");
 }
 
-function jsonShapeHint() {
+function describePlanBlock(plan?: MorningPlanContext) {
+  if (!plan) return "No local schedule or task list was attached.";
+  const events = plan.schedule.length
+    ? plan.schedule.map((event) => (
+      `- ${event.time}${event.endTime ? `–${event.endTime}` : ""} ${event.title}${event.location ? ` · ${event.location}` : ""}`
+    )).join("\n")
+    : "- Nothing fixed on the calendar.";
+  const tasks = plan.tasks.filter((task) => !task.done);
+  const taskLines = tasks.length
+    ? tasks.map((task) => `- [${task.priority}] ${task.title} (${task.context})`).join("\n")
+    : "- No open tasks.";
+  const habits = plan.habits.filter((habit) => !habit.done);
+  const habitLines = habits.length
+    ? habits.map((habit) => `- ${habit.title}`).join("\n")
+    : "- Habits for today are done, or none are saved.";
   return [
-    "Return ONLY valid JSON (no markdown outside the JSON) with this exact shape:",
-    "{",
-    '  "summary": "2-4 sentence morning rundown",',
-    '  "nextActions": ["concrete reaction step 1", "step 2", "step 3"],',
-    '  "opportunities": [',
-    "    {",
-    '      "goalId": "string",',
-    '      "goalTitle": "string",',
-    '      "kind": "opening"|"publication"|"event"|"signal"|"news"|"other",',
-    '      "title": "string",',
-    '      "summary": "what happened",',
-    '      "whyItMatters": "why this helps the goal",',
-    '      "nextSteps": ["what to do next"],',
-    '      "url": "https://...",',
-    '      "source": "site or publisher"',
-    "    }",
-    "  ]",
-    "}",
-    "Return at most 8 opportunities, ranked by usefulness. Prefer the last 60 days. Do not invent URLs.",
-    "LinkedIn private profiles cannot be scraped; only use publicly indexed posts/news.",
+    `Weekday: ${plan.weekday}`,
+    "Fixed schedule:",
+    events,
+    "Open tasks (red = do first, yellow = soon, green = can wait):",
+    taskLines,
+    "Habits still open today:",
+    habitLines,
   ].join("\n");
 }
 
-/** Prompt built from current Firebase goals — meant for Gemini app (Pro / Deep Research). */
-export function buildGeminiNewsPrompt(goals: Goal[], today: string, lifeStory = "") {
+/** Prompt for the automatic morning briefing. */
+export function buildGeminiNewsPrompt(
+  goals: Goal[],
+  today: string,
+  lifeStory = "",
+  plan?: MorningPlanContext,
+  storyMaxChars = 14_000,
+) {
   const active = goalScoutTargets(goals);
   const goalBlock = active.length
     ? describeGoalsBlock(active)
-    : "No active goals yet. Ask what I should watch for career/research opportunities.";
-  const story = lifeStoryForPrompt(lifeStory);
+    : "No active long-term goals yet. Brief from the schedule and open tasks only.";
+  const story = lifeStoryForPrompt(lifeStory, storyMaxChars);
 
   return [
-    "You are my morning opportunity / news scout for Daylight.",
-    "I pasted this from my Daylight goals and life story. Use Google Search / extended search if available.",
-    "Find timely openings, publications, conferences/talks, lab/PI news, and public signals tied to these goals.",
-    "Use the life story to prioritize warm connections, open loops, and realistic next moves (e.g. people I already met).",
-    "Respect relationship cautions in the life story (e.g. do not push cold re-contact after a hard no).",
-    "Do not invent faculty promises or publications that are not in the life story.",
-    "Then tell me what happened and what I should do next.",
+    `Today is ${today}. What should I do today, in order?`,
+    "Use only the schedule and tasks below. Keep fixed calendar blocks as they are.",
+    "Start with red tasks. Skip anything that is not listed.",
+    "Do not search the web. Do not invent news, URLs, meetings, or faculty promises.",
     "",
-    jsonShapeHint(),
+    "Today's plan:",
+    describePlanBlock(plan),
     "",
-    `Today is ${today}.`,
-    "",
-    "My current long-term goals / objectives:",
+    "Long-term goals:",
     goalBlock,
     "",
-    "My life story / relationship map (use for connection-aware opportunities):",
-    story || "(No life story provided yet.)",
+    "Background, short:",
+    story || "(none)",
+    "",
+    "Answer in one JSON object and nothing else:",
+    '{"summary":"2-4 sentences","nextActions":["step 1","step 2"],"opportunities":[]}',
+    "Put today's moves in nextActions. Leave opportunities empty unless a listed task is worth opening as a plan.",
   ].join("\n");
 }
 
@@ -219,7 +249,10 @@ function extractJson(text: string): ScoutJson {
 
 function normalizeKind(value: string | undefined): OpportunityKind {
   const kind = (value ?? "other").toLowerCase();
-  if (kind === "opening" || kind === "publication" || kind === "event" || kind === "signal" || kind === "news") {
+  if (
+    kind === "opening" || kind === "publication" || kind === "event"
+    || kind === "signal" || kind === "news" || kind === "plan"
+  ) {
     return kind;
   }
   return "other";
@@ -285,112 +318,238 @@ export async function launchGeminiNewsScout(prompt: string) {
   await openExternal(GEMINI_APP_URL);
 }
 
-async function askGeminiScout(prompt: string) {
+async function callGeminiModel(model: string, prompt: string, withSearch: boolean) {
   const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-  if (!apiKey) throw new Error("Gemini API key is not configured.");
-
-  const models = ["gemini-2.5-flash", "gemini-3.8-flash"];
-  let lastError = "Gemini scout failed.";
-
-  for (const model of models) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 45_000);
+  try {
     const response = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           contents: [{ role: "user", parts: [{ text: prompt }] }],
-          tools: [{ google_search: {} }],
+          ...(withSearch ? { tools: [{ google_search: {} }] } : {}),
           generationConfig: { temperature: 0.3 },
         }),
       },
     );
-    if (!response.ok) {
-      lastError = `Gemini scout failed (${response.status}) on ${model}.`;
-      continue;
-    }
-    const data = await response.json() as {
+    const data = await response.json().catch(() => ({})) as {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      error?: { message?: string };
     };
-    const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("").trim();
-    if (!text) {
-      lastError = `Gemini returned an empty scout reply on ${model}.`;
-      continue;
+    const text = data.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("").trim() ?? "";
+    return { ok: response.ok, status: response.status, text, message: data.error?.message ?? "" };
+  } catch (error) {
+    const aborted = error instanceof Error && error.name === "AbortError";
+    return { ok: false, status: aborted ? 408 : 0, text: "", message: aborted ? "timed out" : "network error" };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function askGeminiScout(prompt: string) {
+  const apiKey = import.meta.env.VITE_GEMINI_API_KEY;
+  if (!apiKey) throw new Error("Gemini API key is not configured.");
+
+  let lastError = "Gemini scout failed.";
+  let allowSearch = true;
+
+  for (const model of SCOUT_MODELS) {
+    const attempts = allowSearch ? [true, false] : [false];
+    for (const withSearch of attempts) {
+      const result = await callGeminiModel(model, prompt, withSearch);
+      if (result.ok && result.text) return { text: result.text, usedSearch: withSearch };
+      if ((result.status === 400 || result.status === 429) && withSearch) {
+        allowSearch = false;
+        lastError = `Search was unavailable (${result.status}).`;
+        continue;
+      }
+      if (result.status === 404) break;
+      lastError = result.message
+        ? `Gemini scout failed (${result.status || "network"}) on ${model}: ${result.message}`
+        : `Gemini scout failed (${result.status || "network"}) on ${model}.`;
     }
-    return text;
   }
 
   throw new Error(lastError);
 }
 
-export async function runMorningScout(goals: Goal[], today: string, lifeStory = ""): Promise<MorningBriefing> {
+function localPlanBriefing(
+  today: string,
+  plan: MorningPlanContext | undefined,
+  note: string,
+): MorningBriefing {
+  const events = plan?.schedule ?? [];
+  const openTasks = (plan?.tasks ?? []).filter((task) => !task.done);
+  const openHabits = (plan?.habits ?? []).filter((habit) => !habit.done);
+  const nextActions = [
+    ...events.slice(0, 4).map((event) => (
+      `${event.time}${event.endTime ? `–${event.endTime}` : ""} ${event.title}${event.location ? ` · ${event.location}` : ""}`
+    )),
+    ...openTasks.slice(0, 5).map((task) => (
+      task.priority === "red" ? `First: ${task.title}` : task.title
+    )),
+    ...openHabits.slice(0, 3).map((habit) => `Habit: ${habit.title}`),
+  ];
+  return {
+    date: today,
+    generatedAt: new Date().toISOString(),
+    summary: events.length || openTasks.length
+      ? `Today: ${events.length} scheduled block${events.length === 1 ? "" : "s"} and ${openTasks.length} open task${openTasks.length === 1 ? "" : "s"}.`
+      : "Nothing is on today’s schedule yet. Add a class or a task and the next morning briefing will use it.",
+    nextActions: nextActions.length ? nextActions : ["Add the one thing you actually need to finish today."],
+    opportunities: openTasks.slice(0, 6).map((task, index) => ({
+      id: `${today}-task-${index}`,
+      goalId: "",
+      goalTitle: "",
+      kind: "plan" as const,
+      title: task.title,
+      summary: `${task.priority} priority · ${task.context}`,
+      whyItMatters: task.priority === "red" ? "Marked do-first." : "Still open today.",
+      nextSteps: [],
+    })),
+    sourcesNote: note,
+    source: "local",
+  };
+}
+
+let inflightScout: { key: string; promise: Promise<MorningBriefing> } | null = null;
+
+export async function runMorningScout(
+  goals: Goal[],
+  today: string,
+  lifeStory = "",
+  plan?: MorningPlanContext,
+): Promise<MorningBriefing> {
+  if (inflightScout?.key === today) return inflightScout.promise;
+  const promise = runMorningScoutNow(goals, today, lifeStory, plan).finally(() => {
+    if (inflightScout?.key === today) inflightScout = null;
+  });
+  inflightScout = { key: today, promise };
+  return promise;
+}
+
+async function runMorningScoutNow(
+  goals: Goal[],
+  today: string,
+  lifeStory = "",
+  plan?: MorningPlanContext,
+): Promise<MorningBriefing> {
   const active = goalScoutTargets(goals);
-  if (!active.length) {
-    const empty: MorningBriefing = {
-      date: today,
-      generatedAt: new Date().toISOString(),
-      summary: "No active goals to scout yet. Add a goal with watch topics or people.",
-      nextActions: ["Add or update a goal in Goals with watch topics and people to monitor."],
-      opportunities: [],
-      sourcesNote: "Waiting on goals.",
-      source: "empty",
-    };
-    writeBriefing(empty);
-    return empty;
+  if (!import.meta.env.VITE_GEMINI_API_KEY) {
+    const briefing = localPlanBriefing(
+      today,
+      plan,
+      "Gemini key is missing, so this is today’s schedule and tasks only.",
+    );
+    writeBriefing(briefing);
+    return briefing;
   }
 
-  const papers = await fetchOpenAlexPapers(active);
+  const papers = active.length
+    ? await Promise.race([
+      fetchOpenAlexPapers(active),
+      new Promise<PaperHit[]>((resolve) => window.setTimeout(() => resolve([]), 8_000)),
+    ])
+    : [];
   const paperBlock = papers.length
     ? papers.map((paper) => (
       `- [${paper.goalTitle}] ${paper.title} (${paper.date}) by ${paper.authors || "unknown"} · ${paper.url}`
     )).join("\n")
-    : "No OpenAlex hits yet.";
+    : "No recent papers attached.";
 
   const prompt = [
-    buildGeminiNewsPrompt(goals, today, lifeStory),
+    buildGeminiNewsPrompt(goals, today, lifeStory, plan, isDesktopShell() ? 1_800 : 14_000),
     "",
-    "Recent papers already found via OpenAlex (free academic index):",
+    "Recent papers already found via OpenAlex. Mention one only if it should change today’s plan:",
     paperBlock,
-    "",
-    "Use those papers when relevant, and search for additional openings/events/news.",
   ].join("\n");
 
   try {
-    const text = await askGeminiScout(prompt);
-    const briefing = briefingFromJson(
-      extractJson(text),
-      today,
-      "gemini-api",
-      "Built via Gemini API Google Search (fallback path).",
-    );
+    let text: string;
+    let source: MorningBriefing["source"];
+    let sourcesNote: string;
+    if (isDesktopShell()) {
+      text = await runGeminiBrowserScout(prompt);
+      if (text === "PASTED") {
+        const briefing: MorningBriefing = {
+          date: today,
+          generatedAt: new Date().toISOString(),
+          summary: "The prompt is in Gemini. It has not been sent.",
+          nextActions: [],
+          opportunities: [],
+          sourcesNote: "pasted",
+          source: "empty",
+        };
+        writeBriefing(briefing);
+        return briefing;
+      }
+      source = "gemini-app";
+      sourcesNote = "Submitted to a new Gemini tab.";
+    } else {
+      const api = await askGeminiScout(prompt);
+      text = api.text;
+      source = "gemini-api";
+      sourcesNote = api.usedSearch
+        ? "Written automatically from your plan, with a web search."
+        : "Written automatically from your schedule, tasks, and goals.";
+    }
+    let briefing: MorningBriefing;
+    try {
+      briefing = briefingFromJson(extractJson(text), today, source, sourcesNote);
+    } catch {
+      briefing = {
+        date: today,
+        generatedAt: new Date().toISOString(),
+        summary: text.slice(0, 1200),
+        nextActions: [],
+        opportunities: [],
+        sourcesNote: `${sourcesNote} The reply was prose, so it is shown as the summary.`,
+        source,
+      };
+    }
     writeBriefing(briefing);
     return briefing;
   } catch (error) {
-    const briefing: MorningBriefing = {
-      date: today,
-      generatedAt: new Date().toISOString(),
-      summary: papers.length
-        ? "API search was unavailable. Showing recent academic publications related to your goals. Prefer “Open in Gemini” to use your subscription."
-        : `API scout failed (${error instanceof Error ? error.message : "error"}). Use “Open in Gemini” with your subscription instead.`,
-      nextActions: [
-        "Click Open in Gemini, paste (Ctrl+V), run the search there.",
-        "Copy Gemini’s JSON reply and paste it back into Daylight.",
-      ],
-      opportunities: papers.slice(0, 8).map((paper, index) => ({
-        id: `${today}-paper-${index}`,
-        goalId: paper.goalId,
-        goalTitle: paper.goalTitle,
-        kind: "publication" as const,
-        title: paper.title,
-        summary: `Recent work${paper.authors ? ` by ${paper.authors}` : ""}${paper.date ? ` (${paper.date})` : ""}.`,
-        whyItMatters: `Related to your goal “${paper.goalTitle}”.`,
-        nextSteps: ["Skim the abstract and note one talking point or open problem."],
-        url: paper.url || undefined,
-        source: "OpenAlex",
-      })),
-      sourcesNote: "OpenAlex only (free). Gemini app import is the preferred paid-search path.",
-      source: "openalex",
-    };
+    const reason = error instanceof Error ? error.message : "error";
+    if (isDesktopShell()) {
+      const briefing: MorningBriefing = {
+        date: today,
+        generatedAt: new Date().toISOString(),
+        summary: reason,
+        nextActions: [],
+        opportunities: [],
+        sourcesNote: "",
+        source: "empty",
+      };
+      writeBriefing(briefing);
+      return briefing;
+    }
+    const briefing = localPlanBriefing(
+      today,
+      plan,
+      `Could not reach Gemini (${reason}). Showing today’s schedule and tasks.`,
+    );
+    if (papers.length) {
+      briefing.opportunities = [
+        ...briefing.opportunities,
+        ...papers.slice(0, 3).map((paper, index) => ({
+          id: `${today}-paper-${index}`,
+          goalId: paper.goalId,
+          goalTitle: paper.goalTitle,
+          kind: "publication" as const,
+          title: paper.title,
+          summary: `Recent work${paper.authors ? ` by ${paper.authors}` : ""}${paper.date ? ` (${paper.date})` : ""}.`,
+          whyItMatters: `Related to “${paper.goalTitle}”.`,
+          nextSteps: [],
+          url: paper.url || undefined,
+          source: "OpenAlex",
+        })),
+      ].slice(0, 8);
+    }
     writeBriefing(briefing);
     return briefing;
   }

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "shade",
+  "description": "The black cover may dismiss itself",
+  "windows": ["shade"],
+  "permissions": ["allow-screen-shade"]
+}

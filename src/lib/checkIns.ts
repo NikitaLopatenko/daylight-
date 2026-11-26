@@ -37,17 +37,11 @@ export const DEVICE_LABELS: Record<DeviceKind, string> = {
 
 /** Tap options instead of typing. */
 export const CHECK_IN_CATEGORIES = [
-  "Homework / class",
-  "Research / coding",
+  "Homework",
+  "Research",
   "Social media",
-  "Gym / sports",
-  "Table tennis",
-  "Meals",
-  "Commute / walking",
-  "Entertainment",
-  "Chores / errands",
-  "Sleep / rest",
-  "Friends / social",
+  "Commute",
+  "Chores",
   "Other",
 ] as const;
 

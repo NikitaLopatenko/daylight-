@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { readCheckInsEnabled } from "./checkIns";
 import {
   isPermissionGranted as isTauriPermissionGranted,
   requestPermission as requestTauriPermission,
@@ -118,6 +119,17 @@ export async function bringDaylightForward() {
   }
 }
 
+/** Drop the temporary "jump to front" hold so Daylight can stay behind other windows. */
+export async function releaseCheckInRaise(keepOnTop = false) {
+  if (!isTauriRuntime()) return;
+  try {
+    const win = getCurrentWindow();
+    await win.setAlwaysOnTop(keepOnTop);
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Pop the OS window forward + notification + in-app category picker.
  * Cooldown avoids spamming the same half-hour slot every poll tick.
@@ -128,6 +140,8 @@ export async function alertPendingCheckIn(opts: {
   deviceLabel: string;
   force?: boolean;
 }) {
+  if (!opts.force && !readCheckInsEnabled()) return;
+
   const now = Date.now();
   const last = readLastAlert();
   if (!opts.force && last.id === opts.id && now - last.at < ALERT_COOLDOWN_MS) {

@@ -16,6 +16,7 @@
     "notification:default",
     "opener:default",
     "allow-scout-macro",
-    "allow-window-raise"
+    "allow-window-raise",
+    "allow-screen-shade"
   ]
 }
