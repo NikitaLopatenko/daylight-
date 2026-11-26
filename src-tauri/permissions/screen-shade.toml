@@ -1,4 +1,4 @@
 [[permission]]
 identifier = "allow-screen-shade"
-description = "Cover the screen with black, dismiss that cover, or power the display off"
-commands.allow = ["show_screen_shade", "hide_screen_shade", "turn_off_display"]
+description = "Cover the screen with black and dismiss that cover"
+commands.allow = ["show_screen_shade", "hide_screen_shade"]

@@ -1547,14 +1547,6 @@ function App() {
             >
               Dim
             </button>
-            <button
-              className="assistant-trigger"
-              type="button"
-              title="Turn the display off. Programs keep running. Move the mouse to wake the screen. Let go of the mouse and hold still for a second."
-              onClick={() => void invoke("turn_off_display")}
-            >
-              Screen off
-            </button>
             <VoiceMic
               className="topbar-voice"
               listening={voiceListening}

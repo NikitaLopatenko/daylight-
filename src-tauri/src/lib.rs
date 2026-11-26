@@ -30,7 +30,6 @@ pub fn run() {
             window_raise::force_raise_main_window,
             screen_shade::show_screen_shade,
             screen_shade::hide_screen_shade,
-            screen_shade::turn_off_display,
         ])
         .setup(|app| {
             // Register Daylight for Windows startup so it opens after login.

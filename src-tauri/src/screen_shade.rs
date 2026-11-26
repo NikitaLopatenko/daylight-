@@ -41,38 +41,3 @@ pub fn hide_screen_shade(app: AppHandle) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// Power the panel down. Programs keep running; moving the mouse wakes the screen.
-#[tauri::command]
-pub fn turn_off_display() -> Result<(), String> {
-    #[cfg(not(windows))]
-    return Err("Turning the display off is only available on Windows.".into());
-
-    #[cfg(windows)]
-    {
-        // The click that pressed the button would wake the panel again if we
-        // powered it down in the same instant.
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(900));
-            power_off_monitors();
-        });
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn power_off_monitors() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageW, HWND_BROADCAST, SC_MONITORPOWER, WM_SYSCOMMAND,
-    };
-
-    unsafe {
-        let _ = SendMessageW(
-            HWND_BROADCAST,
-            WM_SYSCOMMAND,
-            Some(WPARAM(SC_MONITORPOWER as usize)),
-            Some(LPARAM(2)),
-        );
-    }
-}
