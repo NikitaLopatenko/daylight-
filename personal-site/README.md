@@ -1,8 +1,6 @@
 # Nikita Lopatenko — personal site
 
-Student personal site for LinkedIn, applications, and a simple public home page.
-
-**Live demo (GitHub Pages):** https://nikitalopatenko.github.io/daylight-/
+Student personal site. It is not published. The public page stays down until the design is confirmed.
 
 ## Run locally
 
@@ -18,6 +16,3 @@ npm run dev
 npm run build
 npm run preview
 ```
-
-Deploy is automatic on push to `main` (see `.github/workflows/deploy-site.yml`).
-Later custom domain (`nikitalopatenko.com`, etc.) can point at the same Pages site.
